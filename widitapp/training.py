@@ -427,6 +427,11 @@ def train(
     })
 
     # ---- models ----
+    if resume_state is not None:
+        # Load the weights before the EMA copy and the optimizer are made: loading can rebuild
+        # modules to match the checkpoint (such as WiDiT's output head), and the EMA and the
+        # optimizer must hold the model's final parameters.
+        model.load_state_dict(resume_state["model"])
     model = model.to(device)
     ema = deepcopy(model).to(device)
     requires_grad(ema, False)
@@ -449,7 +454,6 @@ def train(
     # ---- prepare with Accelerate ----
     update_ema(ema, model, decay=0)
     if resume_state is not None:
-        model.load_state_dict(resume_state["model"])
         ema.load_state_dict(resume_state["ema"])
         opt.load_state_dict(resume_state["optimizer"])
     model, ema, opt, training_dataloader = accelerator.prepare(model, ema, opt, training_dataloader)

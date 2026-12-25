@@ -402,3 +402,49 @@ def test_validation_is_not_stoppable_without_resume(tmp_path):
                          validation_dataloader=make_dataloader(1), epochs=1, **train_kwargs(tmp_path))
     assert "should_stop" not in loop.call_args.kwargs
     assert not last_path(tmp_path).exists()
+
+
+class RebuildingLinear(torch.nn.Module):
+    """Like WiDiT's output head: loading a state dict saved without the optional `extra` module
+    rebuilds the model to match (new module objects, `extra` removed)."""
+
+    def __init__(self, extra: bool = True):
+        super().__init__()
+        self.linear = torch.nn.Linear(1, 1)
+        self.extra = torch.nn.Linear(1, 1) if extra else None
+
+    def forward(self, x, timestep=None):
+        out = self.linear(x)
+        return out + self.extra(x) if self.extra is not None else out
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        if self.extra is not None and prefix + "extra.weight" not in state_dict:
+            self.linear = torch.nn.Linear(1, 1)
+            self.extra = None
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def save(self, path):
+        torch.save(self.state_dict(), path)
+
+
+def test_resume_into_model_that_is_rebuilt_on_loading(tmp_path):
+    """A run resumed with a model built differently from the checkpoint (as a WiDiT built with a
+    newer default head, whose head is rebuilt to match the checkpoint when loaded) keeps training
+    the rebuilt modules: the weights are loaded before the EMA copy and the optimizer are made."""
+    torch.manual_seed(0)
+    run_train_on_cpu(model=RebuildingLinear(extra=False), training_dataloader=make_dataloader(),
+                     epochs=1, resume=True, **train_kwargs(tmp_path))
+    after_first = load_resume_checkpoint(str(last_path(tmp_path)))
+    assert "extra.weight" not in after_first["model"]
+
+    model = RebuildingLinear(extra=True)
+    run_train_on_cpu(model=model, training_dataloader=make_dataloader(), epochs=2, resume=True,
+                     **train_kwargs(tmp_path))
+    assert model.extra is None
+    after_second = load_resume_checkpoint(str(last_path(tmp_path)))
+    assert set(after_second["model"]) == set(after_first["model"])
+    assert set(after_second["ema"]) == set(after_first["model"])
+    # The second job trained the rebuilt layer (it was in the optimizer), and the EMA followed it.
+    assert not torch.allclose(after_second["model"]["linear.weight"], after_first["model"]["linear.weight"])
+    assert not torch.allclose(after_second["ema"]["linear.weight"], after_first["ema"]["linear.weight"])
+    torch.testing.assert_close(model.linear.weight.detach(), after_second["model"]["linear.weight"])

@@ -27,6 +27,9 @@ class WiDiTApp(Cluey):
         layers: int = 4,
         use_flash_attention: bool = True,
         timestep_embed_dim: int = None,
+        head_channels: int = None,
+        head_layers: int = None,
+        head_linear: bool = None,
         **kwargs,
     ):
         if "spatial_dim" in kwargs:
@@ -80,6 +83,10 @@ class WiDiTApp(Cluey):
                 num_heads=num_heads,
                 patch_size=patch_size,
             )
+
+        # Output head capacity and linear path (WiDiT's defaults unless given)
+        head_options = dict(head_channels=head_channels, head_layers=head_layers, head_linear=head_linear)
+        model_kwargs.update({key: value for key, value in head_options.items() if value is not None})
 
         model = instantiator(
             in_channels=in_channels,

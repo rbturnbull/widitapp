@@ -387,3 +387,46 @@ def test_app_metrics_inheritance_and_cli_forwarding(use_diffusion):
     assert set(metrics) == set(defaults) | {"custom"}
     assert metrics["custom"].beta == 0.75
     assert set(WiDiTApp().metrics(use_diffusion=use_diffusion)) == set(defaults)
+
+
+def _build_with_mocked_widit(**options):
+    app = WiDiTApp()
+    instantiator = Mock(return_value=torch.nn.Linear(1, 1))
+    with patch("widit.WiDiT", instantiator):
+        app.model(dim=2, use_diffusion=True, hidden_size=32, depth=1, num_heads=2, **options)
+    return instantiator.call_args.kwargs
+
+
+def test_app_model_leaves_head_options_to_widit_by_default():
+    kwargs = _build_with_mocked_widit()
+    assert not {"head_channels", "head_layers", "head_linear"} & set(kwargs)
+
+
+def test_app_model_passes_head_options():
+    kwargs = _build_with_mocked_widit(head_channels=128, head_layers=3, head_linear=False)
+    assert kwargs["head_channels"] == 128
+    assert kwargs["head_layers"] == 3
+    assert kwargs["head_linear"] is False
+
+
+def test_app_model_passes_head_options_to_preset():
+    app = WiDiTApp()
+    preset_instantiator = Mock(return_value=torch.nn.Linear(1, 1))
+    with patch("widit.PRESETS", {"tiny": preset_instantiator}):
+        app.model(preset="tiny", use_diffusion=False, head_layers=2)
+    assert preset_instantiator.call_args.kwargs["head_layers"] == 2
+    assert "head_channels" not in preset_instantiator.call_args.kwargs
+
+
+def test_app_model_builds_widit_with_head_options():
+    import widit
+
+    if "head_layers" not in widit.WiDiT.__init__.__code__.co_varnames:
+        pytest.skip("installed widit has no head_layers option")
+    model = WiDiTApp().model(
+        dim=2, use_diffusion=True, hidden_size=32, depth=1, num_heads=2, window_size=4,
+        use_flash_attention=False, head_channels=16, head_layers=2, head_linear=True,
+    )
+    assert model.head_channels == 16
+    assert model.head_layers == 2
+    assert model.output_linear is not None
