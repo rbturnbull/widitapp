@@ -180,9 +180,18 @@ class WiDiTApp(Cluey):
         wandb: bool = False,
         wandb_project: str = "",
         run_name: str = "",
+        resume: bool = False,
+        checkpoint_every: int = 0,
         **kwargs,
     ):
-        """ Train the model """
+        """Train the model.
+
+        With ``--resume`` training keeps ``checkpoints/last.pt`` in the run's directory and, if it
+        exists, continues from it, so a long training can be split over several jobs that each
+        run the same command. ``last.pt`` is written at the end of every epoch, every
+        ``--checkpoint-every`` optimizer steps (0: only at epoch ends), and when the process gets
+        SIGUSR1 or SIGTERM, after which training stops. Needs ``--run-name``.
+        """
 
         from .training import train
 
@@ -209,6 +218,8 @@ class WiDiTApp(Cluey):
             wandb_logging=wandb,
             wandb_project=wandb_project,
             metrics=self.metrics(use_diffusion=use_diffusion, **kwargs),
+            resume=resume,
+            checkpoint_every=checkpoint_every,
             **loss_kwargs,
         )
 
