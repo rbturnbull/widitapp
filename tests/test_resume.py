@@ -320,3 +320,85 @@ def test_app_train_passes_resume_options(tmp_path):
         app.train(results_dir=tmp_path, use_diffusion=False, run_name="r", resume=True, checkpoint_every=500)
     assert train.call_args.kwargs["resume"] is True
     assert train.call_args.kwargs["checkpoint_every"] == 500
+
+
+def test_last_checkpoint_is_saved_just_before_validation(tmp_path):
+    seen = {}
+
+    def validation(**kwargs):
+        seen["state"] = load_resume_checkpoint(str(last_path(tmp_path)))
+        return {"loss": 0.5}
+
+    with patch("widitapp.training._run_validation_loop", side_effect=validation):
+        run_train_on_cpu(model=make_model(), training_dataloader=make_dataloader(3),
+                         validation_dataloader=make_dataloader(1), epochs=1, resume=True, **train_kwargs(tmp_path))
+
+    assert (seen["state"]["epoch"], seen["state"]["step_in_epoch"], seen["state"]["train_steps"]) == (0, 3, 3)
+
+
+class CountingLinear(Linear):
+    """Counts training and validation calls across the model and its EMA copy (class attribute,
+    so deepcopy shares it), and can send SIGUSR1 on a given validation call."""
+
+    counts = {"train": 0, "eval": 0}
+    signal_on_eval_call = None
+
+    def forward(self, x, timestep=None):
+        mode = "train" if self.training else "eval"
+        CountingLinear.counts[mode] += 1
+        if mode == "eval" and CountingLinear.counts["eval"] == CountingLinear.signal_on_eval_call:
+            os.kill(os.getpid(), signal.SIGUSR1)
+        return self.linear(x)
+
+
+def make_counting_model(seed=0, signal_on_eval_call=None):
+    CountingLinear.counts = {"train": 0, "eval": 0}
+    CountingLinear.signal_on_eval_call = signal_on_eval_call
+    torch.manual_seed(seed)
+    return CountingLinear()
+
+
+def test_signal_during_validation_stops_and_resume_repeats_only_validation(tmp_path):
+    # The signal arrives during the first of 3 validation batches.
+    status = run_train_on_cpu(model=make_counting_model(signal_on_eval_call=1), training_dataloader=make_dataloader(3),
+                              validation_dataloader=make_dataloader(3), epochs=1, resume=True,
+                              **train_kwargs(tmp_path))
+    state = load_resume_checkpoint(str(last_path(tmp_path)))
+    log_text = (tmp_path / "run" / "log.txt").read_text()
+
+    assert status == "stopped"
+    assert CountingLinear.counts == {"train": 3, "eval": 1}  # validation stopped after its first batch
+    assert (state["epoch"], state["step_in_epoch"], state["train_steps"]) == (0, 3, 3)
+    assert "val/loss" not in log_text
+    assert not (tmp_path / "run" / "checkpoints" / "best.pt").exists()
+
+    status = run_train_on_cpu(model=make_counting_model(seed=11), training_dataloader=make_dataloader(3),
+                              validation_dataloader=make_dataloader(3), epochs=1, resume=True,
+                              **train_kwargs(tmp_path))
+    state = load_resume_checkpoint(str(last_path(tmp_path)))
+    log_text = (tmp_path / "run" / "log.txt").read_text()
+
+    assert status == "completed"
+    assert CountingLinear.counts == {"train": 0, "eval": 3}  # only validation ran again, in full
+    assert (state["epoch"], state["step_in_epoch"], state["train_steps"]) == (1, 0, 3)
+    assert "Training for epoch 0 had finished; continuing with its validation" in log_text
+    assert "val/loss=" in log_text
+    assert (tmp_path / "run" / "checkpoints" / "best.pt").exists()
+
+
+def test_validation_loop_returns_none_when_asked_to_stop():
+    dataloader = DataLoader(TensorDataset(torch.ones(2, 1), torch.ones(2, 1)), batch_size=1)
+    result = training_module._run_validation_loop(
+        accelerator=FakeAccelerator(), model_for_eval=torch.nn.Identity(), diffusion=None, dataloader=dataloader,
+        device=torch.device("cpu"), dtype=torch.float32, use_diffusion=False, criterion=torch.nn.MSELoss(),
+        should_stop=lambda: True,
+    )
+    assert result is None
+
+
+def test_validation_is_not_stoppable_without_resume(tmp_path):
+    with patch("widitapp.training._run_validation_loop", return_value={"loss": 0.5}) as loop:
+        run_train_on_cpu(model=make_model(), training_dataloader=make_dataloader(2),
+                         validation_dataloader=make_dataloader(1), epochs=1, **train_kwargs(tmp_path))
+    assert "should_stop" not in loop.call_args.kwargs
+    assert not last_path(tmp_path).exists()

@@ -224,7 +224,12 @@ def _run_validation_loop(
     extra_criteria: Dict[str, torch.nn.Module] | None = None,
     timestep_seed: int = 42,
     diffusion_loss_fn: torch.nn.Module | None = None,
-) -> Dict[str, float]:
+    should_stop=None,
+) -> Dict[str, float] | None:
+    """Mean validation loss and metrics over ``dataloader``.
+
+    If ``should_stop`` is given and returns True before a batch, validation stops and returns None.
+    """
     model_for_eval.eval()
     for name, metric in (extra_criteria or {}).items():
         if not isinstance(name, str) or not name or name == "loss" or name.startswith("val/"):
@@ -235,6 +240,8 @@ def _run_validation_loop(
     rng = torch.Generator(device=device).manual_seed(timestep_seed)
 
     for batch in track(dataloader, total=len(dataloader), description="Validation:"):
+        if should_stop is not None and should_stop():
+            return None
         if not isinstance(batch, (list, tuple)) or len(batch) not in {2, 3}:
             raise ValueError("Validation dataloader must return (x, target) or (x, target, timestep).")
         x, target = batch[0], batch[1]
@@ -331,8 +338,9 @@ def train(
     With ``resume=True`` training can be split over several jobs. It keeps a
     ``checkpoints/last.pt`` with the model, EMA, optimizer and gradient-scaler states and the
     position in training, written at the end of every epoch, every ``checkpoint_every``
-    optimizer steps (0: only at epoch ends) and when the process receives SIGUSR1 or SIGTERM,
-    after which training stops. If ``last.pt`` exists when training starts, it continues from
+    optimizer steps (0: only at epoch ends), just before each validation, and when the process
+    receives SIGUSR1 or SIGTERM, after which training stops (during validation too, which then
+    runs again in full on resuming). If ``last.pt`` exists when training starts, it continues from
     there; an epoch interrupted part way through continues with a newly shuffled order for the
     batches it has left. ``run_name`` is required, so that every job uses the same directory.
 
@@ -507,9 +515,12 @@ def train(
             model.train()
             len_training_dataloader = len(training_dataloader)
             step_in_epoch = start_step_in_epoch if epoch == start_epoch else 0
-            if accelerator.is_main_process and step_in_epoch:
+            if accelerator.is_main_process and 0 < step_in_epoch < len_training_dataloader:
                 logger.info(f"Continuing epoch {epoch} with its last {len_training_dataloader - step_in_epoch:,} batches")
-            for batch in track(training_dataloader, total=len(training_dataloader) - step_in_epoch, description="Training:"):
+            elif accelerator.is_main_process and step_in_epoch >= len_training_dataloader:
+                logger.info(f"Training for epoch {epoch} had finished; continuing with its validation")
+            remaining_batches = training_dataloader if step_in_epoch < len_training_dataloader else ()
+            for batch in track(remaining_batches, total=len(training_dataloader) - step_in_epoch, description="Training:"):
                 if stop:
                     save_last(epoch, step_in_epoch)
                     status = "stopped"
@@ -626,6 +637,9 @@ def train(
 
             # ---- validation (end of epoch) ----
             if validation_dataloader is not None:
+                if resume:
+                    # Validation can take hours: if it is interrupted, the next job repeats only it.
+                    save_last(epoch, len_training_dataloader)
                 val_loss = _run_validation_loop(
                     accelerator=accelerator,
                     model_for_eval=ema,               # evaluate EMA
@@ -638,7 +652,11 @@ def train(
                     extra_criteria=extra_val_criteria or None,
                     timestep_seed=0,  # deterministic validation timesteps
                     diffusion_loss_fn=diffusion_loss_fn,
+                    **({"should_stop": lambda: bool(stop)} if resume else {}),
                 )
+                if val_loss is None:
+                    status = "stopped"  # last.pt was saved just before validation
+                    break
                 val_loss_value, log_payload = build_val_log_payload(
                     val_loss,
                     use_diffusion=use_diffusion,

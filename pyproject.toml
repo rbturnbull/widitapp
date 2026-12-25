@@ -1,6 +1,6 @@
 [project]
 name = "WiDiTApp"
-version = "0.2.0"
+version = "0.2.1"
 description = "An app to use the WiDiT model."
 authors = [{name = "Robert Turnbull"}]
 license = "Apache-2.0"
