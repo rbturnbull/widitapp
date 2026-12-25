@@ -2,6 +2,8 @@ from collections import OrderedDict
 import logging
 import math
 import os
+import signal
+import threading
 from glob import glob
 from copy import deepcopy
 from time import time
@@ -122,6 +124,93 @@ def requires_grad(model, flag=True):
         p.requires_grad = flag
 
 
+LAST_CHECKPOINT_NAME = "last.pt"
+
+
+def unwrap(model):
+    return model.module if hasattr(model, "module") else model
+
+
+def save_resume_checkpoint(
+    path: str,
+    *,
+    model: torch.nn.Module,
+    ema: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scaler,
+    epoch: int,
+    step_in_epoch: int,
+    train_steps: int,
+    best_val_loss: float,
+    best_checkpoint_saved: bool,
+    wandb_run_id: str | None,
+):
+    """Save everything needed to continue training exactly where it stopped.
+
+    ``epoch`` is the epoch to continue in and ``step_in_epoch`` the number of its batches
+    already taken; at the end of an epoch they are the next epoch and 0. The file is
+    written to a temporary name first and then renamed, so a job killed while saving
+    leaves the previous checkpoint intact.
+    """
+    state = {
+        "model": get_state_dict_for_saving(model),
+        "ema": get_state_dict_for_saving(ema),
+        "optimizer": optimizer.state_dict(),
+        "scaler": scaler.state_dict() if scaler is not None else None,
+        "epoch": epoch,
+        "step_in_epoch": step_in_epoch,
+        "train_steps": train_steps,
+        "best_val_loss": best_val_loss,
+        "best_checkpoint_saved": best_checkpoint_saved,
+        "wandb_run_id": wandb_run_id,
+    }
+    tmp_path = f"{path}.tmp"
+    torch.save(state, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def load_resume_checkpoint(path: str, map_location="cpu") -> dict:
+    state = torch.load(path, map_location=map_location, weights_only=False)
+    missing = {"model", "ema", "optimizer", "epoch", "step_in_epoch", "train_steps"} - set(state)
+    if missing:
+        raise ValueError(f"{path} is not a resume checkpoint (missing {sorted(missing)}).")
+    return state
+
+
+class StopRequest:
+    """Records SIGUSR1 or SIGTERM so training can save a resume checkpoint and stop cleanly.
+
+    Slurm can send SIGUSR1 before the time limit (``#SBATCH --signal=B:USR1@600`` or
+    ``--signal=USR1@600``), and sends SIGTERM when a job is cancelled or reaches it.
+    """
+
+    SIGNALS = ("SIGUSR1", "SIGTERM")
+
+    def __init__(self):
+        self.signal_name = None
+        self._previous = {}
+
+    def __bool__(self):
+        return self.signal_name is not None
+
+    def _handle(self, signum, frame):
+        self.signal_name = signal.Signals(signum).name
+
+    def install(self):
+        if threading.current_thread() is not threading.main_thread():
+            return self
+        for name in self.SIGNALS:
+            signum = getattr(signal, name, None)
+            if signum is not None:
+                self._previous[signum] = signal.signal(signum, self._handle)
+        return self
+
+    def restore(self):
+        for signum, handler in self._previous.items():
+            signal.signal(signum, handler)
+        self._previous.clear()
+
+
 @torch.no_grad()
 def _run_validation_loop(
     accelerator: Accelerator,
@@ -234,7 +323,21 @@ def train(
     wandb_log_artifacts: bool = False,
     diffusion_loss_fn: torch.nn.Module | None = None,
     metrics: Dict[str, torch.nn.Module] | None = None,
-):
+    resume: bool = False,
+    checkpoint_every: int = 0,
+) -> str:
+    """Train ``model`` and keep the EMA weights with the best validation loss in ``checkpoints/best.pt``.
+
+    With ``resume=True`` training can be split over several jobs. It keeps a
+    ``checkpoints/last.pt`` with the model, EMA, optimizer and gradient-scaler states and the
+    position in training, written at the end of every epoch, every ``checkpoint_every``
+    optimizer steps (0: only at epoch ends) and when the process receives SIGUSR1 or SIGTERM,
+    after which training stops. If ``last.pt`` exists when training starts, it continues from
+    there; an epoch interrupted part way through continues with a newly shuffled order for the
+    batches it has left. ``run_name`` is required, so that every job uses the same directory.
+
+    Returns "completed" when every epoch has run, or "stopped" when a signal stopped training.
+    """
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     assert cuda_is_available(), "Training currently requires at least one GPU."
@@ -250,6 +353,15 @@ def train(
     }
     train_dtype = dtype_map[precision]
 
+    if resume and not run_name:
+        raise ValueError("resume=True needs a run_name, so that every job uses the same results directory.")
+    if checkpoint_every < 0:
+        raise ValueError("checkpoint_every must be 0 or a positive number of steps.")
+    last_path = f"{results_dir}/{run_name}/checkpoints/{LAST_CHECKPOINT_NAME}" if resume else None
+    resume_state = None
+    if resume and os.path.exists(last_path):
+        resume_state = load_resume_checkpoint(last_path)
+
     # ---- experiment dirs & logger ----
     if accelerator.is_main_process:
         os.makedirs(results_dir, exist_ok=True)
@@ -261,6 +373,11 @@ def train(
         os.makedirs(checkpoint_dir, exist_ok=True)
         logger = create_logger(experiment_dir)
         logger.info(f"Experiment directory: {experiment_dir}")
+        if resume_state is not None:
+            logger.info(
+                f"Resuming from {last_path}: epoch={resume_state['epoch']}, "
+                f"step_in_epoch={resume_state['step_in_epoch']}, global_step={resume_state['train_steps']}"
+            )
     else:
         logger = logging.getLogger("train")  # no handlers; quiet worker
 
@@ -283,7 +400,10 @@ def train(
             if wandb_config:
                 run_cfg.update(wandb_config)
             
-            wandb.init(project=wandb_project, name=run_name, config=run_cfg, dir=experiment_dir)
+            wandb_resume = {}
+            if resume_state is not None and resume_state.get("wandb_run_id"):
+                wandb_resume = dict(id=resume_state["wandb_run_id"], resume="allow")
+            wandb.init(project=wandb_project, name=run_name, config=run_cfg, dir=experiment_dir, **wandb_resume)
             # If you want gradients & params logged (can be heavy):
             # wandb.watch(model, log="all", log_freq=log_every)
 
@@ -320,7 +440,14 @@ def train(
 
     # ---- prepare with Accelerate ----
     update_ema(ema, model, decay=0)
+    if resume_state is not None:
+        model.load_state_dict(resume_state["model"])
+        ema.load_state_dict(resume_state["ema"])
+        opt.load_state_dict(resume_state["optimizer"])
     model, ema, opt, training_dataloader = accelerator.prepare(model, ema, opt, training_dataloader)
+    scaler = getattr(accelerator, "scaler", None)
+    if resume_state is not None and scaler is not None and resume_state.get("scaler") is not None:
+        scaler.load_state_dict(resume_state["scaler"])
     if validation_dataloader is not None:
         validation_dataloader = accelerator.prepare(validation_dataloader)
 
@@ -331,172 +458,237 @@ def train(
     start_time = time()
     best_val_loss = float("inf")
     best_checkpoint_saved = False
+    start_epoch, start_step_in_epoch = 0, 0
+    if resume_state is not None:
+        train_steps = resume_state["train_steps"]
+        best_val_loss = resume_state.get("best_val_loss", best_val_loss)
+        best_checkpoint_saved = resume_state.get("best_checkpoint_saved", False)
+        start_epoch, start_step_in_epoch = resume_state["epoch"], resume_state["step_in_epoch"]
+
+    wandb_run_id = None
+    if accelerator.is_main_process and wandb_logging and wandb is not None and getattr(wandb, "run", None) is not None:
+        wandb_run_id = getattr(wandb.run, "id", None)
+
+    def save_last(epoch_to_continue: int, step_in_epoch_done: int):
+        wait = getattr(accelerator, "wait_for_everyone", None)
+        if wait is not None:
+            wait()
+        if accelerator.is_main_process:
+            save_resume_checkpoint(
+                last_path,
+                model=model,
+                ema=ema,
+                optimizer=opt,
+                scaler=scaler,
+                epoch=epoch_to_continue,
+                step_in_epoch=step_in_epoch_done,
+                train_steps=train_steps,
+                best_val_loss=best_val_loss,
+                best_checkpoint_saved=best_checkpoint_saved,
+                wandb_run_id=wandb_run_id,
+            )
+
+    stop = StopRequest()
+    if resume:
+        stop.install()
+    status = "completed"
 
     if accelerator.is_main_process:
-        logger.info(f"Training for {epochs} epoch(s)...")
+        if start_epoch >= epochs:
+            logger.info(f"Training already finished all {epochs} epoch(s) in {last_path}; nothing to do.")
+        else:
+            logger.info(f"Training for {epochs} epoch(s)...")
 
-    for epoch in range(epochs):
-        if accelerator.is_main_process:
-            logger.info(f"Epoch {epoch}...")
-
-        model.train()
-        len_training_dataloader = len(training_dataloader)
-        for batch in track(training_dataloader, total=len(training_dataloader), description="Training:"):
-            # Expect (x, target)
-            if not isinstance(batch, (list, tuple)) or len(batch) not in {2, 3}:
-                raise ValueError("Training dataloader must return (x, target) or (x, target, timestep).")
-            x, target = batch[0], batch[1]
-            timestep = batch[2] - 1 if len(batch) == 3 else None
-
-            x = x.to(device=accelerator.device, dtype=train_dtype, non_blocking=True)
-            target = target.to(device=accelerator.device, dtype=train_dtype, non_blocking=True)
-
-            x_is_finite = is_finite_tensor(x, accelerator)
-            target_is_finite = is_finite_tensor(target, accelerator)
-            if not x_is_finite or not target_is_finite:
-                opt.zero_grad(set_to_none=True)
-                if accelerator.is_main_process:
-                    logger.warning(
-                        f"Skipping non-finite training batch at epoch={epoch}, step={train_steps + 1}: "
-                        f"x_is_finite={x_is_finite}, target_is_finite={target_is_finite}"
-                    )
-                continue
-
-            local_oom = torch.tensor(0.0, device=accelerator.device)
-            loss = None
-            try:
-                with accelerator.autocast():
-                    if use_diffusion:
-                        timestep = torch.randint(0, diffusion.num_timesteps, (x.shape[0],), device=accelerator.device)
-                        # Mirror your earlier logic: model(input=target, conditioned=x)
-                        loss_dict = diffusion.training_losses(
-                            model, target, timestep, dict(conditioned=x),
-                            **({"image_loss_fn": diffusion_loss_fn} if diffusion_loss_fn is not None else {}),
-                        )
-                        loss = loss_dict["loss"].mean()
-                    else:
-                        y = model(x, timestep=timestep)
-                        loss = criterion(y, target)
-            except Exception as error:
-                if not is_cuda_out_of_memory(error):
-                    raise
-                local_oom.fill_(1.0)
-                if cuda_is_available():
-                    torch.cuda.empty_cache()
-
-            any_oom = accelerator.reduce(local_oom, reduction="sum").item() > 0
-            if any_oom:
-                clear_after_cuda_oom(opt)
-                if accelerator.is_main_process:
-                    logger.warning(
-                        f"Skipping CUDA out-of-memory training batch at epoch={epoch}, step={train_steps + 1}: "
-                        f"x=({tensor_info_for_logging(x)}), target=({tensor_info_for_logging(target)})"
-                    )
-                continue
-
-            if not is_loss_finite(loss, accelerator):
-                opt.zero_grad(set_to_none=True)
-                if accelerator.is_main_process:
-                    logger.warning(
-                        f"Skipping non-finite training loss at epoch={epoch}, step={train_steps + 1}: "
-                        f"loss={loss_value_for_logging(loss)}"
-                    )
-                continue
-
-            opt.zero_grad(set_to_none=True)
-            accelerator.backward(loss)
-            opt.step()
-            update_ema(ema, model)
-
-            running_loss += loss.item()
-            log_steps += 1
-            train_steps += 1
-
-            # ---- logging ----
-            if train_steps % log_every == 0:
-                torch.cuda.synchronize()
-                end_time = time()
-                steps_per_sec = log_steps / max(end_time - start_time, 1e-6)
-                avg_loss = running_loss / log_steps
-                avg_loss_tensor = torch.tensor(avg_loss, device=accelerator.device)
-                avg_loss_tensor = accelerator.reduce(avg_loss_tensor, reduction="mean")
-                avg_loss_val = avg_loss_tensor.item()
-
-                if accelerator.is_main_process:
-                    logger.info(
-                        f"(epoch={epoch:03d}, step={train_steps:07d}/{len_training_dataloader}, {train_steps/len_training_dataloader*100:.1f}%) "
-                        f"train/loss={avg_loss_val:.4f}  speed={steps_per_sec:.2f} steps/s"
-                    )
-                    if wandb_logging and wandb is not None:
-                        wandb.log(
-                            {
-                                "train/loss": avg_loss_val,
-                                "train/steps_per_sec": steps_per_sec,
-                                "epoch": epoch,
-                                "global_step": train_steps,
-                            },
-                            step=train_steps,
-                        )
-
-                running_loss = 0.0
-                log_steps = 0
-                start_time = time()
-
-
-        # ---- validation (end of epoch) ----
-        if validation_dataloader is not None:
-            val_loss = _run_validation_loop(
-                accelerator=accelerator,
-                model_for_eval=ema,               # evaluate EMA
-                diffusion=diffusion,
-                dataloader=validation_dataloader,
-                device=accelerator.device,
-                dtype=train_dtype,
-                use_diffusion=use_diffusion,
-                criterion=criterion,
-                extra_criteria=extra_val_criteria or None,
-                timestep_seed=0,  # deterministic validation timesteps
-                diffusion_loss_fn=diffusion_loss_fn,
-            )
-            val_loss_value, log_payload = build_val_log_payload(
-                val_loss,
-                use_diffusion=use_diffusion,
-                epoch=epoch,
-                train_steps=train_steps,
-            )
+    try:
+        for epoch in range(start_epoch, epochs):
             if accelerator.is_main_process:
-                logger.info(f"(epoch={epoch:03d}) val/loss={val_loss_value:.4f}")
-                for name, value in val_loss.items():
-                    if name != "loss":
-                        logger.info(f"(epoch={epoch:03d}) val/{name}={value:.4f}")
-                if wandb_logging and wandb is not None:
-                    wandb.log(log_payload, step=train_steps)
+                logger.info(f"Epoch {epoch}...")
 
-                # Save best
-                val_loss_is_finite = math.isfinite(val_loss_value)
-                is_best = val_loss_is_finite and val_loss_value < best_val_loss
-                save_missing_best = not best_checkpoint_saved
-                if is_best or save_missing_best:
-                    if val_loss_is_finite:
-                        best_val_loss = val_loss_value
-                    best_checkpoint_saved = True
-                    best_path = f"{checkpoint_dir}/best.pt"
-                    ema.save(best_path)
-                    if is_best:
-                        logger.info(f"New best checkpoint (val_loss={val_loss_value:.4f}) saved to {best_path}")
-                    else:
+            model.train()
+            len_training_dataloader = len(training_dataloader)
+            step_in_epoch = start_step_in_epoch if epoch == start_epoch else 0
+            if accelerator.is_main_process and step_in_epoch:
+                logger.info(f"Continuing epoch {epoch} with its last {len_training_dataloader - step_in_epoch:,} batches")
+            for batch in track(training_dataloader, total=len(training_dataloader) - step_in_epoch, description="Training:"):
+                if stop:
+                    save_last(epoch, step_in_epoch)
+                    status = "stopped"
+                    break
+                if step_in_epoch >= len_training_dataloader:
+                    break
+                step_in_epoch += 1
+
+                # Expect (x, target)
+                if not isinstance(batch, (list, tuple)) or len(batch) not in {2, 3}:
+                    raise ValueError("Training dataloader must return (x, target) or (x, target, timestep).")
+                x, target = batch[0], batch[1]
+                timestep = batch[2] - 1 if len(batch) == 3 else None
+
+                x = x.to(device=accelerator.device, dtype=train_dtype, non_blocking=True)
+                target = target.to(device=accelerator.device, dtype=train_dtype, non_blocking=True)
+
+                x_is_finite = is_finite_tensor(x, accelerator)
+                target_is_finite = is_finite_tensor(target, accelerator)
+                if not x_is_finite or not target_is_finite:
+                    opt.zero_grad(set_to_none=True)
+                    if accelerator.is_main_process:
                         logger.warning(
-                            "Validation loss is non-finite and no best checkpoint exists; "
-                            f"saved fallback checkpoint to {best_path}"
+                            f"Skipping non-finite training batch at epoch={epoch}, step={train_steps + 1}: "
+                            f"x_is_finite={x_is_finite}, target_is_finite={target_is_finite}"
                         )
+                    continue
 
-                    if wandb_logging and wandb is not None and wandb_log_artifacts:
-                        art = wandb.Artifact(f"{model_string_name}-best", type="model")
-                        art.add_file(best_path)
-                        wandb.log_artifact(art)
+                local_oom = torch.tensor(0.0, device=accelerator.device)
+                loss = None
+                try:
+                    with accelerator.autocast():
+                        if use_diffusion:
+                            timestep = torch.randint(0, diffusion.num_timesteps, (x.shape[0],), device=accelerator.device)
+                            # Mirror your earlier logic: model(input=target, conditioned=x)
+                            loss_dict = diffusion.training_losses(
+                                model, target, timestep, dict(conditioned=x),
+                                **({"image_loss_fn": diffusion_loss_fn} if diffusion_loss_fn is not None else {}),
+                            )
+                            loss = loss_dict["loss"].mean()
+                        else:
+                            y = model(x, timestep=timestep)
+                            loss = criterion(y, target)
+                except Exception as error:
+                    if not is_cuda_out_of_memory(error):
+                        raise
+                    local_oom.fill_(1.0)
+                    if cuda_is_available():
+                        torch.cuda.empty_cache()
+
+                any_oom = accelerator.reduce(local_oom, reduction="sum").item() > 0
+                if any_oom:
+                    clear_after_cuda_oom(opt)
+                    if accelerator.is_main_process:
+                        logger.warning(
+                            f"Skipping CUDA out-of-memory training batch at epoch={epoch}, step={train_steps + 1}: "
+                            f"x=({tensor_info_for_logging(x)}), target=({tensor_info_for_logging(target)})"
+                        )
+                    continue
+
+                if not is_loss_finite(loss, accelerator):
+                    opt.zero_grad(set_to_none=True)
+                    if accelerator.is_main_process:
+                        logger.warning(
+                            f"Skipping non-finite training loss at epoch={epoch}, step={train_steps + 1}: "
+                            f"loss={loss_value_for_logging(loss)}"
+                        )
+                    continue
+
+                opt.zero_grad(set_to_none=True)
+                accelerator.backward(loss)
+                opt.step()
+                update_ema(ema, model)
+
+                running_loss += loss.item()
+                log_steps += 1
+                train_steps += 1
+
+                if resume and checkpoint_every and train_steps % checkpoint_every == 0:
+                    save_last(epoch, step_in_epoch)
+
+                # ---- logging ----
+                if train_steps % log_every == 0:
+                    torch.cuda.synchronize()
+                    end_time = time()
+                    steps_per_sec = log_steps / max(end_time - start_time, 1e-6)
+                    avg_loss = running_loss / log_steps
+                    avg_loss_tensor = torch.tensor(avg_loss, device=accelerator.device)
+                    avg_loss_tensor = accelerator.reduce(avg_loss_tensor, reduction="mean")
+                    avg_loss_val = avg_loss_tensor.item()
+
+                    if accelerator.is_main_process:
+                        logger.info(
+                            f"(epoch={epoch:03d}, step={train_steps:07d}/{len_training_dataloader}, {train_steps/len_training_dataloader*100:.1f}%) "
+                            f"train/loss={avg_loss_val:.4f}  speed={steps_per_sec:.2f} steps/s"
+                        )
+                        if wandb_logging and wandb is not None:
+                            wandb.log(
+                                {
+                                    "train/loss": avg_loss_val,
+                                    "train/steps_per_sec": steps_per_sec,
+                                    "epoch": epoch,
+                                    "global_step": train_steps,
+                                },
+                                step=train_steps,
+                            )
+
+                    running_loss = 0.0
+                    log_steps = 0
+                    start_time = time()
+
+            if status == "stopped":
+                break
+
+            # ---- validation (end of epoch) ----
+            if validation_dataloader is not None:
+                val_loss = _run_validation_loop(
+                    accelerator=accelerator,
+                    model_for_eval=ema,               # evaluate EMA
+                    diffusion=diffusion,
+                    dataloader=validation_dataloader,
+                    device=accelerator.device,
+                    dtype=train_dtype,
+                    use_diffusion=use_diffusion,
+                    criterion=criterion,
+                    extra_criteria=extra_val_criteria or None,
+                    timestep_seed=0,  # deterministic validation timesteps
+                    diffusion_loss_fn=diffusion_loss_fn,
+                )
+                val_loss_value, log_payload = build_val_log_payload(
+                    val_loss,
+                    use_diffusion=use_diffusion,
+                    epoch=epoch,
+                    train_steps=train_steps,
+                )
+                if accelerator.is_main_process:
+                    logger.info(f"(epoch={epoch:03d}) val/loss={val_loss_value:.4f}")
+                    for name, value in val_loss.items():
+                        if name != "loss":
+                            logger.info(f"(epoch={epoch:03d}) val/{name}={value:.4f}")
+                    if wandb_logging and wandb is not None:
+                        wandb.log(log_payload, step=train_steps)
+
+                    # Save best
+                    val_loss_is_finite = math.isfinite(val_loss_value)
+                    is_best = val_loss_is_finite and val_loss_value < best_val_loss
+                    save_missing_best = not best_checkpoint_saved
+                    if is_best or save_missing_best:
+                        if val_loss_is_finite:
+                            best_val_loss = val_loss_value
+                        best_checkpoint_saved = True
+                        best_path = f"{checkpoint_dir}/best.pt"
+                        ema.save(best_path)
+                        if is_best:
+                            logger.info(f"New best checkpoint (val_loss={val_loss_value:.4f}) saved to {best_path}")
+                        else:
+                            logger.warning(
+                                "Validation loss is non-finite and no best checkpoint exists; "
+                                f"saved fallback checkpoint to {best_path}"
+                            )
+
+                        if wandb_logging and wandb is not None and wandb_log_artifacts:
+                            art = wandb.Artifact(f"{model_string_name}-best", type="model")
+                            art.add_file(best_path)
+                            wandb.log_artifact(art)
+
+            if resume:
+                save_last(epoch + 1, 0)
+    finally:
+        stop.restore()
 
     # ---- final checkpoint ----
     if accelerator.is_main_process:
+        if status == "stopped":
+            logger.info(
+                f"Stopped by {stop.signal_name}; saved {last_path}. "
+                "Run the same command again with resume to continue."
+            )
         if wandb_logging and wandb is not None:
             wandb.summary["best/val_loss"] = best_val_loss
             wandb.finish()
+    return status

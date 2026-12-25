@@ -294,6 +294,8 @@ def test_app_train_builds_model_dataloaders_and_calls_training(tmp_path):
         wandb_project="WiDiTApp",
         loss_fn=ANY,
         metrics=ANY,
+        resume=False,
+        checkpoint_every=0,
     )
     assert isinstance(train.call_args.kwargs["loss_fn"], torch.nn.MSELoss)
     assert set(train.call_args.kwargs["metrics"]) == {"mse", "smoothl1"}
