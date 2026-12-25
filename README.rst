@@ -386,11 +386,11 @@ Package your command-line app
 ----------------------------------
 
 If your class lives in ``myapp/apps.py``, add these entry points to your app's
-Poetry configuration and install that app with ``python -m pip install -e .``:
+``pyproject.toml`` and install that app with ``python -m pip install -e .``:
 
 .. code-block:: toml
 
-    [tool.poetry.scripts]
+    [project.scripts]
     myapp = "myapp.apps:MyApp.main"
     myapp-tools = "myapp.apps:MyApp.tools"
 
@@ -424,15 +424,15 @@ when adapting the base class to your own files and task.
 Development
 ==================================
 
-Install the project and its development dependencies with Poetry, then run the
-tests:
+Install the project and its development dependencies with
+`uv <https://docs.astral.sh/uv/>`_, then run the tests:
 
 .. code-block:: bash
 
     git clone https://github.com/rbturnbull/WiDiTApp.git
     cd WiDiTApp
-    poetry install
-    poetry run pytest
+    uv sync
+    uv run pytest
 
 The tests cover app configuration, data loader construction, training helpers,
 and diffusion utilities. Running the training example itself requires CUDA.

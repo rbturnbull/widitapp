@@ -1,49 +1,61 @@
-[tool.poetry]
+[project]
 name = "WiDiTApp"
 version = "0.1.15"
 description = "An app to use the WiDiT model."
-authors = ["Robert Turnbull"]
+authors = [{name = "Robert Turnbull"}]
 license = "Apache-2.0"
 readme = "README.rst"
-repository = "https://github.com/rbturnbull/WiDiTApp/"
-documentation = "https://rbturnbull.github.io/WiDiTApp"
-homepage = "https://github.com/rbturnbull/WiDiTApp/"
+requires-python = ">=3.10,<3.15"
 keywords = ["torchapp", "pytorch", "deep learning", "command-line interface"]
 # For classifiers see https://pypi.org/classifiers/
 classifiers = [
-    "License :: OSI Approved :: Apache Software License",
     "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Libraries :: Python Modules",
-    "Topic :: Scientific/Engineering :: Artificial Intelligence"
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "cluey>=0.1.0",
+    "WiDiT>=0.1.15",
+    "accelerate>=1.10.1",
+    "wandb>=0.21.4",
+    # Split so Python 3.14 gets a numpy with cp314 wheels; 2.3.x requires Python >=3.11.
+    "numpy>=2.2.6; python_version < '3.11'",
+    "numpy>=2.3.2; python_version >= '3.11'",
 ]
 
-[tool.poetry.dependencies]
-python = ">=3.10,<3.15"
-cluey = ">=0.1.0"
-WiDiT = ">=0.1.15"
-accelerate = ">=1.10.1"
-wandb = ">=0.21.4"
-# Split so Python 3.14 gets a numpy with cp314 wheels; 2.3.x requires Python >=3.11.
-numpy = [
-    {version = ">=2.2.6", python = "<3.11"},
-    {version = ">=2.3.2", python = ">=3.11"},
+[project.urls]
+Homepage = "https://github.com/rbturnbull/WiDiTApp/"
+Repository = "https://github.com/rbturnbull/WiDiTApp/"
+Documentation = "https://rbturnbull.github.io/WiDiTApp"
+
+[dependency-groups]
+dev = [
+    "pytest>=6.2.5",
+    "ipykernel>=6.6.1",
+    "coverage>=5.5",
+    "autopep8>=1.5.7",
+    "Sphinx>=4.2.0",
+    "nbsphinx>=0.8.7",
+    "sphinx-rtd-theme>=1.0.0",
+    "sphinx-autobuild>=2021.3.14",
+    "myst-parser>=0.15.2",
+    "pre-commit>=2.15.0",
+    "sphinx-copybutton>=0.4.0",
+    "black>=21.10b0",
+    "sphinx-click",
 ]
 
-
-[tool.poetry.group.dev.dependencies]
-pytest = ">=6.2.5"
-ipykernel = ">=6.6.1"
-coverage = ">=5.5"
-autopep8 = ">=1.5.7"
-Sphinx = ">=4.2.0"
-nbsphinx = ">=0.8.7"
-sphinx-rtd-theme = ">=1.0.0"
-sphinx-autobuild = ">=2021.3.14"
-myst-parser = ">=0.15.2"
-pre-commit = ">=2.15.0"
-sphinx-copybutton = ">=0.4.0"
-black = ">=21.10b0"
+[tool.uv.sources]
 sphinx-click = {git = "https://github.com/rbturnbull/sphinx-click.git"}
+
+[tool.uv.build-backend]
+module-root = ""
 
 [tool.pytest.ini_options]
 minversion = "6.0"
@@ -52,6 +64,5 @@ testpaths = [
 ]
 
 [build-system]
-requires = ["poetry-core>=1.0.0"]
-build-backend = "poetry.core.masonry.api"
-
+requires = ["uv_build>=0.13.0,<0.14"]
+build-backend = "uv_build"
