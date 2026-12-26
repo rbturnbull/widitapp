@@ -30,6 +30,7 @@ class WiDiTApp(Cluey):
         head_channels: int = None,
         head_layers: int = None,
         head_linear: bool = None,
+        head_modulation: bool = None,
         **kwargs,
     ):
         if "spatial_dim" in kwargs:
@@ -85,7 +86,10 @@ class WiDiTApp(Cluey):
             )
 
         # Output head capacity and linear path (WiDiT's defaults unless given)
-        head_options = dict(head_channels=head_channels, head_layers=head_layers, head_linear=head_linear)
+        head_options = dict(
+            head_channels=head_channels, head_layers=head_layers, head_linear=head_linear,
+            head_modulation=head_modulation,
+        )
         model_kwargs.update({key: value for key, value in head_options.items() if value is not None})
 
         model = instantiator(

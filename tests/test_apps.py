@@ -399,11 +399,12 @@ def _build_with_mocked_widit(**options):
 
 def test_app_model_leaves_head_options_to_widit_by_default():
     kwargs = _build_with_mocked_widit()
-    assert not {"head_channels", "head_layers", "head_linear"} & set(kwargs)
+    assert not {"head_channels", "head_layers", "head_linear", "head_modulation"} & set(kwargs)
 
 
 def test_app_model_passes_head_options():
-    kwargs = _build_with_mocked_widit(head_channels=128, head_layers=3, head_linear=False)
+    kwargs = _build_with_mocked_widit(head_channels=128, head_layers=3, head_linear=False, head_modulation=False)
+    assert kwargs["head_modulation"] is False
     assert kwargs["head_channels"] == 128
     assert kwargs["head_layers"] == 3
     assert kwargs["head_linear"] is False
