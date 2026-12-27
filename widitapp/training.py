@@ -7,7 +7,7 @@ import threading
 from glob import glob
 from copy import deepcopy
 from time import time
-from typing import Optional, Dict
+from typing import Any, Callable, Optional, Dict
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
@@ -108,6 +108,177 @@ def clear_after_cuda_oom(optimizer: torch.optim.Optimizer):
     optimizer.zero_grad(set_to_none=True)
     if cuda_is_available():
         torch.cuda.empty_cache()
+
+
+FP16_MAX = 65504.0
+
+
+def _autocast_context(accelerator, autocast: bool, compute: Callable[[], torch.Tensor]) -> torch.Tensor:
+    """``compute()`` with the accelerator's mixed precision (``autocast``) or in fp32 with fp32 inputs."""
+    if autocast:
+        with accelerator.autocast():
+            return compute()
+    return _run_in_fp32(compute)
+
+
+def _run_in_fp32(compute: Callable[[], torch.Tensor]) -> torch.Tensor:
+    defaults = compute.__defaults__ or ()
+    as_fp32 = tuple(v.float() if isinstance(v, torch.Tensor) and v.is_floating_point() else v for v in defaults)
+    return compute(*as_fp32)
+
+
+def capture_rng_state() -> Dict[str, Any]:
+    """The CPU and CUDA random states, so a training step can be replayed with the same noise."""
+    state = {"cpu": torch.get_rng_state()}
+    if cuda_is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def restore_rng_state(state: Dict[str, Any]):
+    torch.set_rng_state(state["cpu"])
+    if "cuda" in state and cuda_is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def tensor_stats(tensor: torch.Tensor) -> str:
+    values = tensor.detach().float()
+    finite = torch.isfinite(values)
+    n_bad = int((~finite).sum())
+    good = values[finite]
+    if good.numel() == 0:
+        return f"shape={tuple(tensor.shape)}, all {n_bad} values non-finite"
+    return (
+        f"shape={tuple(tensor.shape)}, min={good.min().item():.4g}, max={good.max().item():.4g}, "
+        f"mean={good.mean().item():.4g}, std={good.std().item() if good.numel() > 1 else 0.0:.4g}, "
+        f"non-finite={n_bad}"
+    )
+
+
+def _first_tensor(value):
+    if isinstance(value, torch.Tensor):
+        return value
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            found = _first_tensor(item)
+            if found is not None:
+                return found
+    if isinstance(value, dict):
+        for item in value.values():
+            found = _first_tensor(item)
+            if found is not None:
+                return found
+    return None
+
+
+def trace_activations(model: torch.nn.Module, run_forward: Callable[[], torch.Tensor]) -> Dict[str, Any]:
+    """Run ``run_forward`` with a hook on every module of ``model``.
+
+    Returns the loss it gives, the modules in the order they ran with the largest absolute value
+    of each one's output, and the first module whose output was non-finite although its inputs
+    were finite (where a NaN or an infinity started).
+    """
+    records = []
+    first_bad = None
+
+    def hook(name):
+        def fn(module, inputs, output):
+            nonlocal first_bad
+            out = _first_tensor(output)
+            if out is None or not out.is_floating_point():
+                return
+            out = out.detach()
+            finite = bool(torch.isfinite(out).all())
+            finite_values = out[torch.isfinite(out)]
+            max_abs = finite_values.abs().max().item() if finite_values.numel() else float("nan")
+            records.append((name, type(module).__name__, str(out.dtype).replace("torch.", ""), max_abs, finite))
+            if not finite and first_bad is None:
+                inp = _first_tensor(inputs)
+                inputs_finite = inp is None or not inp.is_floating_point() or bool(torch.isfinite(inp).all())
+                if inputs_finite:
+                    first_bad = (name, type(module).__name__, tensor_stats(inp) if inp is not None else "no tensor input")
+        return fn
+
+    handles = [module.register_forward_hook(hook(name or "<model>")) for name, module in model.named_modules()]
+    try:
+        with torch.no_grad():
+            loss = run_forward()
+    finally:
+        for handle in handles:
+            handle.remove()
+    return {"loss": loss, "records": records, "first_bad": first_bad}
+
+
+def diagnose_non_finite_loss(
+    model: torch.nn.Module,
+    run_forward: Callable[[bool], torch.Tensor],
+    rng_state: Dict[str, Any],
+    inputs: Dict[str, torch.Tensor],
+    dump_path: str | None = None,
+    top: int = 8,
+) -> list[str]:
+    """Find out where a non-finite training loss came from. Returns lines for the log.
+
+    ``run_forward(autocast)`` must compute the per-sample loss of the step again (with the same
+    timesteps), and ``rng_state`` is the random state from just before the step, so the replay
+    draws the same noise. The step is replayed with mixed precision, as in training, with a hook
+    on every module, and then in fp32. ``inputs`` are logged and, with ``dump_path``, saved with the
+    model's weights and the random state so the step can be reproduced offline.
+    """
+    lines = []
+    for name, tensor in inputs.items():
+        if isinstance(tensor, torch.Tensor):
+            lines.append(f"  {name}: {tensor_stats(tensor)}")
+    bad_parameters = [name for name, p in model.named_parameters() if not bool(torch.isfinite(p.detach()).all())]
+    lines.append(
+        f"  non-finite parameters: {len(bad_parameters)}"
+        + (f" (first: {', '.join(bad_parameters[:5])})" if bad_parameters else "")
+    )
+
+    restore_rng_state(rng_state)
+    trace = trace_activations(model, lambda: run_forward(True))
+    lines.append(f"  replay with mixed precision: loss per sample = {tensor_stats(trace['loss'])}")
+    if trace["first_bad"] is not None:
+        name, kind, inp = trace["first_bad"]
+        lines.append(f"  first non-finite output: {name} ({kind}), from finite input {inp}")
+    elif bool(torch.isfinite(trace["loss"]).all()):
+        lines.append("  the replay's loss is finite: the non-finite value did not reproduce")
+    else:
+        lines.append("  no module output was non-finite: the loss computation itself gave the non-finite value")
+    largest = sorted((r for r in trace["records"] if math.isfinite(r[3])), key=lambda r: -r[3])[:top]
+    for name, kind, dtype, max_abs, finite in largest:
+        flag = " (above the fp16 range)" if dtype == "float16" and max_abs >= FP16_MAX else ""
+        lines.append(f"  largest |activation|: {name} ({kind}, {dtype}) = {max_abs:.4g}{flag}")
+    n_fp16_near_max = sum(1 for r in trace["records"] if r[2] == "float16" and math.isfinite(r[3]) and r[3] > FP16_MAX / 4)
+    if n_fp16_near_max:
+        lines.append(f"  {n_fp16_near_max} fp16 outputs are within a factor of 4 of the fp16 maximum ({FP16_MAX:g})")
+
+    restore_rng_state(rng_state)
+    with torch.no_grad():
+        loss32 = run_forward(False)
+    finite32 = bool(torch.isfinite(loss32).all())
+    replay_finite = bool(torch.isfinite(trace["loss"]).all())
+    if replay_finite:
+        verdict = ""
+    elif finite32:
+        verdict = " -> finite in fp32: a mixed-precision overflow"
+    else:
+        verdict = " -> also non-finite in fp32"
+    lines.append(f"  replay in fp32: loss per sample = {tensor_stats(loss32)}{verdict}")
+
+    if dump_path is not None:
+        os.makedirs(os.path.dirname(dump_path), exist_ok=True)
+        torch.save(
+            {
+                "inputs": {k: v.detach().cpu() if isinstance(v, torch.Tensor) else v for k, v in inputs.items()},
+                "rng_state": rng_state,
+                "model": get_state_dict_for_saving(model),
+                "report": lines,
+            },
+            dump_path,
+        )
+        lines.append(f"  saved the batch, random state and weights to {dump_path}")
+    return lines
 
 
 @torch.no_grad()
@@ -332,6 +503,9 @@ def train(
     metrics: Dict[str, torch.nn.Module] | None = None,
     resume: bool = False,
     checkpoint_every: int = 0,
+    max_consecutive_skips: int = 100,
+    max_non_finite_dumps: int = 3,
+    max_grad_norm: float = 0.0,
 ) -> str:
     """Train ``model`` and keep the EMA weights with the best validation loss in ``checkpoints/best.pt``.
 
@@ -344,8 +518,22 @@ def train(
     there; an epoch interrupted part way through continues with a newly shuffled order for the
     batches it has left. ``run_name`` is required, so that every job uses the same directory.
 
+    A batch whose loss is not finite is skipped, and the step is replayed to find where the
+    non-finite value started (see ``diagnose_non_finite_loss``); the first ``max_non_finite_dumps``
+    such batches are saved, with the weights, in ``checkpoints/non-finite-*.pt``. If
+    ``max_consecutive_skips`` batches in a row are skipped (non-finite or out of GPU memory),
+    training saves ``last.pt`` (with ``resume=True``) and stops with an error, rather than running
+    on without learning.
+
+    With ``max_grad_norm > 0`` the gradients are clipped to that total norm before each optimizer
+    step, and the mean gradient norm (before clipping) and the share of clipped steps are logged
+    with the training loss. A step whose gradient norm is not finite is skipped (with fp16 the
+    gradient scaler also skips such steps).
+
     Returns "completed" when every epoch has run, or "stopped" when a signal stopped training.
     """
+    if max_grad_norm < 0:
+        raise ValueError("max_grad_norm must be 0 (no clipping) or positive.")
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     assert cuda_is_available(), "Training currently requires at least one GPU."
@@ -467,6 +655,8 @@ def train(
     train_steps = 0
     log_steps = 0
     running_loss = 0.0
+    running_grad_norm = 0.0
+    clipped_steps = 0
     start_time = time()
     best_val_loss = float("inf")
     best_checkpoint_saved = False
@@ -504,6 +694,19 @@ def train(
     if resume:
         stop.install()
     status = "completed"
+    consecutive_skips = 0
+    non_finite_dumps = 0
+
+    def note_skip(epoch: int, step_in_epoch_done: int):
+        nonlocal consecutive_skips
+        consecutive_skips += 1
+        if max_consecutive_skips and consecutive_skips >= max_consecutive_skips:
+            if resume:
+                save_last(epoch, step_in_epoch_done)
+            raise RuntimeError(
+                f"{consecutive_skips} training batches in a row were skipped (non-finite or out of GPU memory) "
+                f"at epoch={epoch}, step={train_steps + 1}; stopping instead of running on without learning."
+            )
 
     if accelerator.is_main_process:
         if start_epoch >= epochs:
@@ -551,23 +754,28 @@ def train(
                             f"Skipping non-finite training batch at epoch={epoch}, step={train_steps + 1}: "
                             f"x_is_finite={x_is_finite}, target_is_finite={target_is_finite}"
                         )
+                    note_skip(epoch, step_in_epoch)
                     continue
 
                 local_oom = torch.tensor(0.0, device=accelerator.device)
                 loss = None
+                if use_diffusion:
+                    timestep = torch.randint(0, diffusion.num_timesteps, (x.shape[0],), device=accelerator.device)
+                rng_state = capture_rng_state()
+
+                def compute_loss(x=x, target=target, timestep=timestep):
+                    """The loss per sample of this batch (or the batch loss without diffusion)."""
+                    if use_diffusion:
+                        # Mirror your earlier logic: model(input=target, conditioned=x)
+                        return diffusion.training_losses(
+                            model, target, timestep, dict(conditioned=x),
+                            **({"image_loss_fn": diffusion_loss_fn} if diffusion_loss_fn is not None else {}),
+                        )["loss"]
+                    return criterion(model(x, timestep=timestep), target)
+
                 try:
                     with accelerator.autocast():
-                        if use_diffusion:
-                            timestep = torch.randint(0, diffusion.num_timesteps, (x.shape[0],), device=accelerator.device)
-                            # Mirror your earlier logic: model(input=target, conditioned=x)
-                            loss_dict = diffusion.training_losses(
-                                model, target, timestep, dict(conditioned=x),
-                                **({"image_loss_fn": diffusion_loss_fn} if diffusion_loss_fn is not None else {}),
-                            )
-                            loss = loss_dict["loss"].mean()
-                        else:
-                            y = model(x, timestep=timestep)
-                            loss = criterion(y, target)
+                        loss = compute_loss().mean()
                 except Exception as error:
                     if not is_cuda_out_of_memory(error):
                         raise
@@ -577,27 +785,65 @@ def train(
 
                 any_oom = accelerator.reduce(local_oom, reduction="sum").item() > 0
                 if any_oom:
+                    loss = None
                     clear_after_cuda_oom(opt)
                     if accelerator.is_main_process:
                         logger.warning(
                             f"Skipping CUDA out-of-memory training batch at epoch={epoch}, step={train_steps + 1}: "
                             f"x=({tensor_info_for_logging(x)}), target=({tensor_info_for_logging(target)})"
                         )
+                    note_skip(epoch, step_in_epoch)
                     continue
 
                 if not is_loss_finite(loss, accelerator):
+                    loss_value = loss_value_for_logging(loss)
+                    # Free this step's graph before anything else runs: keeping it would hold
+                    # its activations in GPU memory and make every later batch run out of memory.
+                    loss = None
                     opt.zero_grad(set_to_none=True)
+                    if cuda_is_available():
+                        torch.cuda.empty_cache()
                     if accelerator.is_main_process:
                         logger.warning(
                             f"Skipping non-finite training loss at epoch={epoch}, step={train_steps + 1}: "
-                            f"loss={loss_value_for_logging(loss)}"
+                            f"loss={loss_value}"
                         )
+                        if non_finite_dumps < max_non_finite_dumps:
+                            non_finite_dumps += 1
+                            dump_path = (
+                                f"{results_dir}/{run_name}/checkpoints/non-finite-epoch{epoch:03d}-batch{step_in_epoch:07d}.pt"
+                                if run_name else None
+                            )
+                            try:
+                                report = diagnose_non_finite_loss(
+                                    model,
+                                    lambda autocast: (
+                                        _autocast_context(accelerator, autocast, compute_loss)
+                                    ),
+                                    rng_state,
+                                    {"x": x, "target": target, "timestep": timestep},
+                                    dump_path=dump_path,
+                                )
+                                logger.warning("Non-finite loss diagnosis:\n" + "\n".join(report))
+                            except Exception as error:  # the diagnosis must never stop training
+                                logger.warning(f"Could not diagnose the non-finite loss: {error!r}")
+                            finally:
+                                if cuda_is_available():
+                                    torch.cuda.empty_cache()
+                    note_skip(epoch, step_in_epoch)
                     continue
 
                 opt.zero_grad(set_to_none=True)
                 accelerator.backward(loss)
+                if max_grad_norm > 0:
+                    grad_norm = accelerator.clip_grad_norm_(model.parameters(), max_grad_norm)
+                    grad_norm = float(grad_norm.item() if isinstance(grad_norm, torch.Tensor) else grad_norm)
+                    if math.isfinite(grad_norm):
+                        running_grad_norm += grad_norm
+                        clipped_steps += int(grad_norm > max_grad_norm)
                 opt.step()
                 update_ema(ema, model)
+                consecutive_skips = 0
 
                 running_loss += loss.item()
                 log_steps += 1
@@ -620,12 +866,23 @@ def train(
                         logger.info(
                             f"(epoch={epoch:03d}, step={train_steps:07d}/{len_training_dataloader}, {train_steps/len_training_dataloader*100:.1f}%) "
                             f"train/loss={avg_loss_val:.4f}  speed={steps_per_sec:.2f} steps/s"
+                            + (
+                                f"  grad_norm={running_grad_norm / log_steps:.3g}  clipped={clipped_steps / log_steps:.0%}"
+                                if max_grad_norm > 0 else ""
+                            )
                         )
                         if wandb_logging and wandb is not None:
                             wandb.log(
                                 {
                                     "train/loss": avg_loss_val,
                                     "train/steps_per_sec": steps_per_sec,
+                                    **(
+                                        {
+                                            "train/grad_norm": running_grad_norm / log_steps,
+                                            "train/clipped_fraction": clipped_steps / log_steps,
+                                        }
+                                        if max_grad_norm > 0 else {}
+                                    ),
                                     "epoch": epoch,
                                     "global_step": train_steps,
                                 },
@@ -633,6 +890,8 @@ def train(
                             )
 
                     running_loss = 0.0
+                    running_grad_norm = 0.0
+                    clipped_steps = 0
                     log_steps = 0
                     start_time = time()
 

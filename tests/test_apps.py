@@ -296,6 +296,9 @@ def test_app_train_builds_model_dataloaders_and_calls_training(tmp_path):
         metrics=ANY,
         resume=False,
         checkpoint_every=0,
+        precision="fp16",
+        max_consecutive_skips=100,
+        max_grad_norm=0.0,
     )
     assert isinstance(train.call_args.kwargs["loss_fn"], torch.nn.MSELoss)
     assert set(train.call_args.kwargs["metrics"]) == {"mse", "smoothl1"}
@@ -431,3 +434,13 @@ def test_app_model_builds_widit_with_head_options():
     assert model.head_channels == 16
     assert model.head_layers == 2
     assert model.output_linear is not None
+
+
+def test_app_train_cli_has_precision_and_skip_limit():
+    from cluey.testing import CliRunner
+
+    result = CliRunner().invoke(WiDiTApp().tools_app, ["train", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "--precision" in result.output
+    assert "--max-consecutive-skips" in result.output
+    assert "--max-grad-norm" in result.output

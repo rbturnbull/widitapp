@@ -10,6 +10,8 @@ from torch.utils.data import DataLoader, TensorDataset
 
 import widitapp.training as training_module
 from widitapp.training import (
+    capture_rng_state,
+    diagnose_non_finite_loss,
     _run_validation_loop,
     build_loss_fn,
     build_val_log_payload,
@@ -41,6 +43,9 @@ class FakeAccelerator:
 
     def backward(self, loss):
         loss.backward()
+
+    def clip_grad_norm_(self, parameters, max_norm):
+        return torch.nn.utils.clip_grad_norm_(parameters, max_norm)
 
     def autocast(self):
         return torch.autocast(device_type="cpu", enabled=False)
@@ -852,9 +857,206 @@ def test_train_diffusion_skips_non_finite_loss_and_continues(tmp_path):
             run_name="diffusion-skip-loss",
         )
 
-    assert diffusion.calls == 2
+    # two training steps, and the first step replayed twice (mixed precision and fp32) to diagnose it
+    assert diffusion.calls == 4
     log_text = (tmp_path / "diffusion-skip-loss" / "log.txt").read_text()
     assert "Skipping non-finite training loss" in log_text
+    assert "Non-finite loss diagnosis" in log_text
+
+
+def test_train_frees_the_graph_of_a_skipped_non_finite_step(tmp_path):
+    """The graph of a non-finite step must not stay alive into the next step: on a GPU it holds the
+    step's activations, so every later batch ran out of memory and training stopped learning."""
+    import weakref
+
+    class DiffusionModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(1.0))
+
+        def forward(self, x, t, conditioned=None):
+            return x * self.weight
+
+    class FakeDiffusion:
+        num_timesteps = 5
+
+        def __init__(self):
+            self.calls = 0
+            self.nan_loss = None
+            self.alive_at_next_step = None
+
+        def training_losses(self, model, target, timestep, model_kwargs):
+            self.calls += 1
+            prediction = model(target, timestep, **model_kwargs)
+            loss = prediction.flatten(start_dim=1).mean(dim=1)
+            if self.calls == 1:
+                loss = loss * float("nan")
+                self.nan_loss = weakref.ref(loss)
+                return {"loss": loss}
+            if self.alive_at_next_step is None and self.calls == 4:  # the next training step
+                self.alive_at_next_step = self.nan_loss() is not None
+            return {"loss": loss}
+
+    diffusion = FakeDiffusion()
+    dataloader = DataLoader(TensorDataset(torch.ones(2, 1, 1, 1), torch.ones(2, 1, 1, 1)), batch_size=1)
+    with patch("widitapp.training.create_diffusion", return_value=diffusion):
+        run_train_on_cpu(
+            model=DiffusionModel(), training_dataloader=dataloader, results_dir=str(tmp_path), epochs=1,
+            log_every=100, use_diffusion=True, precision="fp32", learning_rate=0.1, run_name="free-graph",
+        )
+    assert diffusion.calls == 4
+    assert diffusion.alive_at_next_step is False
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_train_stops_after_too_many_consecutive_skips(tmp_path, resume):
+    class DiffusionModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(1.0))
+
+        def forward(self, x, t, conditioned=None):
+            return x * self.weight
+
+    class AlwaysNaN:
+        num_timesteps = 5
+
+        def training_losses(self, model, target, timestep, model_kwargs):
+            return {"loss": model(target, timestep, **model_kwargs).flatten(start_dim=1).mean(dim=1) * float("nan")}
+
+    dataloader = DataLoader(TensorDataset(torch.ones(6, 1, 1, 1), torch.ones(6, 1, 1, 1)), batch_size=1)
+    with patch("widitapp.training.create_diffusion", return_value=AlwaysNaN()):
+        with pytest.raises(RuntimeError, match="3 training batches in a row were skipped"):
+            run_train_on_cpu(
+                model=DiffusionModel(), training_dataloader=dataloader, results_dir=str(tmp_path), epochs=1,
+                log_every=100, use_diffusion=True, precision="fp32", learning_rate=0.1, run_name="stop-skips",
+                max_consecutive_skips=3, resume=resume,
+            )
+    assert (tmp_path / "stop-skips" / "checkpoints" / "last.pt").exists() == resume
+    # only the first max_non_finite_dumps (3) non-finite batches are saved
+    assert len(list((tmp_path / "stop-skips" / "checkpoints").glob("non-finite-*.pt"))) == 3
+
+
+def test_train_resets_the_skip_count_after_a_good_step(tmp_path):
+    class DiffusionModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(1.0))
+
+        def forward(self, x, t, conditioned=None):
+            return x * self.weight
+
+    class EveryOtherNaN:
+        num_timesteps = 5
+
+        def __init__(self):
+            self.steps = 0
+
+        def training_losses(self, model, target, timestep, model_kwargs):
+            loss = model(target, timestep, **model_kwargs).flatten(start_dim=1).mean(dim=1)
+            return {"loss": loss * float("nan") if self.steps % 2 == 0 else loss}
+
+    diffusion = EveryOtherNaN()
+    dataloader = DataLoader(TensorDataset(torch.ones(6, 1, 1, 1), torch.ones(6, 1, 1, 1)), batch_size=1)
+
+    def count_steps(*args, **kwargs):
+        diffusion.steps += 1
+
+    with patch("widitapp.training.create_diffusion", return_value=diffusion), \
+            patch("widitapp.training.capture_rng_state", side_effect=lambda: count_steps() or {"cpu": torch.get_rng_state()}):
+        run_train_on_cpu(
+            model=DiffusionModel(), training_dataloader=dataloader, results_dir=str(tmp_path), epochs=1,
+            log_every=100, use_diffusion=True, precision="fp32", learning_rate=0.1, run_name="reset-skips",
+            max_consecutive_skips=2, max_non_finite_dumps=0,
+        )
+
+
+class Overflow(torch.nn.Module):
+    """Gives infinity for large inputs, like an fp16 overflow."""
+
+    def forward(self, x):
+        return torch.where(x.abs() > 10, x * float("inf"), x)
+
+
+class TraceModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.first = torch.nn.Linear(2, 2)
+        self.overflow = Overflow()
+        self.last = torch.nn.Linear(2, 1)
+        with torch.no_grad():
+            self.first.weight.fill_(100.0)
+            self.first.bias.zero_()
+
+    def forward(self, x):
+        return self.last(self.overflow(self.first(x)))
+
+
+def test_diagnose_non_finite_loss_finds_the_first_bad_module(tmp_path):
+    model = TraceModel()
+    x = torch.ones(3, 2)
+    dump = tmp_path / "dump.pt"
+    report = diagnose_non_finite_loss(
+        model,
+        lambda autocast: model(x).squeeze(1),
+        capture_rng_state(),
+        {"x": x},
+        dump_path=str(dump),
+    )
+    text = "\n".join(report)
+    assert "first non-finite output: overflow (Overflow)" in text
+    assert "largest |activation|: first (Linear" in text
+    assert "also non-finite in fp32" in text
+    assert "non-finite parameters: 0" in text
+    saved = torch.load(dump, weights_only=False)
+    assert torch.equal(saved["inputs"]["x"], x)
+    assert "first.weight" in saved["model"]
+    assert saved["report"][0].startswith("  x:")
+
+
+def test_diagnose_non_finite_loss_reports_a_mixed_precision_overflow():
+    model = TraceModel()
+    with torch.no_grad():
+        model.first.weight.fill_(1.0)
+    x = torch.ones(1, 2)
+
+    def run_forward(autocast):
+        out = model(x).squeeze(1)
+        return out * float("inf") if autocast else out
+
+    text = "\n".join(diagnose_non_finite_loss(model, run_forward, capture_rng_state(), {"x": x}))
+    assert "no module output was non-finite" in text
+    assert "finite in fp32: a mixed-precision overflow" in text
+
+
+def test_diagnose_non_finite_loss_replays_the_same_noise():
+    model = TraceModel()
+    with torch.no_grad():
+        model.first.weight.fill_(1.0)
+    state = capture_rng_state()
+    expected = torch.randn(4)
+    seen = []
+
+    def run_forward(autocast):
+        noise = torch.randn(4)
+        seen.append(noise)
+        return model(noise[:2].unsqueeze(0)).squeeze(1)
+
+    text = "\n".join(diagnose_non_finite_loss(model, run_forward, state, {}))
+    assert "did not reproduce" in text
+    assert "mixed-precision overflow" not in text
+    assert len(seen) == 2
+    assert all(torch.equal(noise, expected) for noise in seen)
+
+
+def test_diagnose_non_finite_loss_lists_non_finite_parameters():
+    model = TraceModel()
+    with torch.no_grad():
+        model.last.bias.fill_(float("nan"))
+    x = torch.ones(1, 2) * 0.001
+    text = "\n".join(diagnose_non_finite_loss(model, lambda autocast: model(x).squeeze(1), capture_rng_state(), {"x": x}))
+    assert "non-finite parameters: 1 (first: last.bias)" in text
+    assert "first non-finite output: last (Linear)" in text
 
 
 @pytest.mark.parametrize("with_metrics", [False, True])
@@ -1201,3 +1403,54 @@ def test_validation_rejects_metrics_without_scalar_tensor_output(output_kind):
             device=accelerator.device, dtype=torch.float32, use_diffusion=False,
             criterion=build_loss_fn("mse"), extra_criteria={"custom": InvalidMetric()},
         )
+
+
+class ScaleModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.tensor(1.0))
+
+    def forward(self, x, timestep=None, **kwargs):
+        return x * self.weight
+
+
+def _train_one_step_with_large_gradient(tmp_path, max_grad_norm, run_name):
+    model = ScaleModel()
+    # target far from the prediction: the gradient of the MSE loss is about 2 * 1000 = 2000
+    dataloader = DataLoader(TensorDataset(torch.ones(1, 1, 1, 1), torch.full((1, 1, 1, 1), 1001.0)), batch_size=1)
+    run_train_on_cpu(
+        model=model, training_dataloader=dataloader, results_dir=str(tmp_path), epochs=1, log_every=1,
+        use_diffusion=False, precision="fp32", learning_rate=0.1, run_name=run_name, max_grad_norm=max_grad_norm,
+    )
+    return model.weight.item(), (tmp_path / run_name / "log.txt").read_text()
+
+
+def test_train_clips_gradients(tmp_path):
+    unclipped, unclipped_log = _train_one_step_with_large_gradient(tmp_path, 0.0, "no-clip")
+    clipped, clipped_log = _train_one_step_with_large_gradient(tmp_path, 1.0, "clip")
+    # Adam's first step moves a weight by about the learning rate whatever the gradient's size,
+    # so check the direction here and the clipped norm in test_train_clipping_bounds_the_gradient
+    assert unclipped > 1.0 and clipped > 1.0
+    assert "grad_norm=" not in unclipped_log
+    assert "grad_norm=2e+03" in clipped_log
+    assert "clipped=100%" in clipped_log
+
+
+def test_train_clipping_bounds_the_gradient(tmp_path):
+    seen = []
+    original = torch.nn.utils.clip_grad_norm_
+
+    def spy(parameters, max_norm):
+        parameters = list(parameters)
+        norm = original(parameters, max_norm)
+        seen.append(torch.sqrt(sum(p.grad.pow(2).sum() for p in parameters)).item())
+        return norm
+
+    with patch("torch.nn.utils.clip_grad_norm_", side_effect=spy):
+        _train_one_step_with_large_gradient(tmp_path, 1.0, "clip-bound")
+    assert seen and seen[0] == pytest.approx(1.0, rel=1e-4)
+
+
+def test_train_rejects_negative_max_grad_norm(tmp_path):
+    with pytest.raises(ValueError, match="max_grad_norm"):
+        _train_one_step_with_large_gradient(tmp_path, -1.0, "bad")

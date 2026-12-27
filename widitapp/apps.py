@@ -193,6 +193,9 @@ class WiDiTApp(Cluey):
         run_name: str = "",
         resume: bool = False,
         checkpoint_every: int = 0,
+        precision: str = "fp16",
+        max_consecutive_skips: int = 100,
+        max_grad_norm: float = 0.0,
         **kwargs,
     ):
         """Train the model.
@@ -202,6 +205,12 @@ class WiDiTApp(Cluey):
         run the same command. ``last.pt`` is written at the end of every epoch, every
         ``--checkpoint-every`` optimizer steps (0: only at epoch ends), and when the process gets
         SIGUSR1 or SIGTERM, after which training stops. Needs ``--run-name``.
+
+        ``--max-consecutive-skips`` stops training with an error when that many batches in a row
+        are skipped (non-finite or out of GPU memory; 0: never).
+        ``--max-grad-norm`` clips the gradients to that total norm before each step (0: no clipping).
+        ``--precision bf16`` uses bfloat16 mixed precision, which has the range of fp32 and so
+        cannot overflow the way fp16 can (fp16 activations above 65504 become infinite).
         """
 
         from .training import train
@@ -231,6 +240,9 @@ class WiDiTApp(Cluey):
             metrics=self.metrics(use_diffusion=use_diffusion, **kwargs),
             resume=resume,
             checkpoint_every=checkpoint_every,
+            precision=precision,
+            max_consecutive_skips=max_consecutive_skips,
+            max_grad_norm=max_grad_norm,
             **loss_kwargs,
         )
 
